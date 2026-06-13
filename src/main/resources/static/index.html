@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Vêtement Lite</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: "class",
+            theme: {
+                extend: {
+                    colors: {
+                        brand: {
+                            50: "#ecfdf5", 400: "#34d399", 500: "#10b981", 600: "#059669", 700: "#047857"
+                        }
+                    },
+                    fontFamily: { sans: ["Inter", "ui-sans-serif", "system-ui", "sans-serif"] }
+                }
+            }
+        };
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
+    <style>
+        body { font-family: "Inter", sans-serif; }
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 9999px; }
+        .toast-enter { animation: toastIn .25s ease forwards; }
+        @keyframes toastIn { from { opacity: 0; transform: translateY(-8px);} to { opacity: 1; transform: translateY(0);} }
+    </style>
+</head>
+<body class="bg-slate-950 text-slate-200 min-h-screen antialiased">
+
+<!-- Toast container -->
+<div id="toasts" class="fixed top-4 right-4 z-50 flex flex-col gap-2 w-80"></div>
+
+<!-- Top bar (hidden on auth view) -->
+<header id="topbar" class="hidden border-b border-slate-800/80 bg-slate-900/40 backdrop-blur sticky top-0 z-30">
+    <div class="max-w-6xl mx-auto px-5 py-3 flex items-center justify-between">
+        <div class="flex items-center gap-2">
+            <div class="h-7 w-7 rounded-md bg-brand-500/20 ring-1 ring-brand-500/40 flex items-center justify-center">
+                <span class="text-brand-400 font-semibold">V</span>
+            </div>
+            <h1 class="text-sm font-semibold tracking-wide">Vêtement <span class="text-brand-400">Lite</span></h1>
+            <span id="roleBadge" class="ml-2 text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-800 text-slate-400"></span>
+        </div>
+        <div class="flex items-center gap-3">
+            <span id="userLabel" class="text-xs text-slate-400"></span>
+            <button id="logoutBtn" class="text-xs px-3 py-1.5 rounded-md border border-slate-700 hover:border-brand-500 hover:text-brand-400 transition">Sign out</button>
+        </div>
+    </div>
+</header>
+
+<main id="app" class="max-w-6xl mx-auto px-5 py-8"></main>
+
+<!-- Modal root -->
+<div id="modalRoot"></div>
+
+<script>
+    "use strict";
+
+
+    const API_BASE = "/api/v1";
+    const TOKEN_KEY = "vetement_lite_token";
+
+    const session = {
+        get token() { return localStorage.getItem(TOKEN_KEY); },
+        set token(v) { v ? localStorage.setItem(TOKEN_KEY, v) : localStorage.removeItem(TOKEN_KEY); },
+        role: null,
+        name: null,
+        email: null
+    };
+
+    /* ----------------------------- Toasts ----------------------------- */
+    function toast(message, type = "success") {
+        const wrap = document.getElementById("toasts");
+        const colors = {
+            success: "border-brand-500/50 bg-brand-500/10 text-brand-300",
+            error: "border-red-500/50 bg-red-500/10 text-red-300",
+            info: "border-slate-600 bg-slate-800/80 text-slate-200"
+        };
+        const el = document.createElement("div");
+        el.className = `toast-enter border ${colors[type] || colors.info} text-sm rounded-lg px-4 py-3 shadow-lg`;
+        el.textContent = message;
+        wrap.appendChild(el);
+        setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .3s"; }, 2600);
+        setTimeout(() => el.remove(), 3000);
+    }
+
+    /* --------------------------- API helper --------------------------- */
+    async function api(path, { method = "GET", body = null, auth = true } = {}) {
+        const headers = { "Content-Type": "application/json" };
+        if (auth && session.token) headers["Authorization"] = `Bearer ${session.token}`;
+        const res = await fetch(`${API_BASE}${path}`, {
+            method,
+            headers,
+            body: body ? JSON.stringify(body) : null
+        });
+        if (res.status === 401) {
+            // token expired / invalid -> force re-auth
+            if (session.token) { session.token = null; renderAuth(); }
+            throw new Error("Session expired. Please sign in again.");
+        }
+        if (res.status === 204) return null;
+        const text = await res.text();
+        const data = text ? JSON.parse(text) : null;
+        if (!res.ok) {
+            const msg = (data && (data.message || data.error)) || `Request failed (${res.status})`;
+            throw new Error(msg);
+        }
+        return data;
+    }
+
+    /* --------------------------- JWT decode --------------------------- */
+    function decodeJwt(token) {
+        try {
+            const payload = token.split(".")[1];
+            const json = atob(payload.replace(/-/g, "+").replace(/_/g, "/"));
+            return JSON.parse(decodeURIComponent(escape(json)));
+        } catch (e) { return {}; }
+    }
+
+    const money = (n) => "$" + Number(n || 0).toFixed(2);
+    const esc = (s) => String(s ?? "").replace(/[&<>\"']/g, (c) =>
+        ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+    /* =================================================================== *
+     *  AUTH VIEW
+     * =================================================================== */
+    function renderAuth() {
+        document.getElementById("topbar").classList.add("hidden");
+        const app = document.getElementById("app");
+        app.innerHTML = `
+        <div class="min-h-[80vh] flex items-center justify-center">
+          <div class="w-full max-w-sm">
+            <div class="text-center mb-8">
+              <div class="mx-auto h-12 w-12 rounded-xl bg-brand-500/20 ring-1 ring-brand-500/40 flex items-center justify-center mb-4">
+                <span class="text-brand-400 text-xl font-semibold">V</span>
+              </div>
+              <h1 class="text-2xl font-semibold">Vêtement <span class="text-brand-400">Lite</span></h1>
+              <p class="text-slate-500 text-sm mt-1">Sign in to continue</p>
+            </div>
+            <div class="flex mb-5 rounded-lg bg-slate-900 p-1 text-sm border border-slate-800">
+              <button id="tabLogin" class="flex-1 py-2 rounded-md bg-slate-800 text-slate-100">Login</button>
+              <button id="tabRegister" class="flex-1 py-2 rounded-md text-slate-400">Register</button>
+            </div>
+            <form id="authForm" class="space-y-4">
+              <div id="nameField" class="hidden">
+                <label class="block text-xs text-slate-400 mb-1">Name</label>
+                <input name="name" type="text" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:border-brand-500" />
+              </div>
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">Email</label>
+                <input name="email" type="email" required value="user@vetement.com" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:border-brand-500" />
+              </div>
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">Password</label>
+                <input name="password" type="password" required value="user123" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:border-brand-500" />
+              </div>
+              <div id="roleField" class="hidden">
+                <label class="block text-xs text-slate-400 mb-1">Role</label>
+                <select name="role" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:border-brand-500">
+                  <option value="USER">User</option>
+                  <option value="ADMIN">Admin</option>
+                </select>
+              </div>
+              <button type="submit" class="w-full bg-brand-600 hover:bg-brand-500 text-white text-sm font-medium rounded-lg py-2.5 transition">Continue</button>
+            </form>
+            <p class="text-center text-[11px] text-slate-600 mt-6 leading-relaxed">
+              Seeded demo accounts:<br/>
+              admin@vetement.com / admin123 &nbsp;·&nbsp; user@vetement.com / user123
+            </p>
+          </div>
+        </div>`;
+
+        let mode = "login";
+        const tabLogin = document.getElementById("tabLogin");
+        const tabRegister = document.getElementById("tabRegister");
+        const nameField = document.getElementById("nameField");
+        const roleField = document.getElementById("roleField");
+
+        function setMode(next) {
+            mode = next;
+            const active = "flex-1 py-2 rounded-md bg-slate-800 text-slate-100";
+            const idle = "flex-1 py-2 rounded-md text-slate-400";
+            tabLogin.className = mode === "login" ? active : idle;
+            tabRegister.className = mode === "register" ? active : idle;
+            nameField.classList.toggle("hidden", mode !== "register");
+            roleField.classList.toggle("hidden", mode !== "register");
+        }
+        tabLogin.onclick = () => setMode("login");
+        tabRegister.onclick = () => setMode("register");
+
+        document.getElementById("authForm").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const fd = new FormData(e.target);
+            try {
+                let auth;
+                if (mode === "login") {
+                    auth = await api("/auth/login", {
+                        method: "POST", auth: false,
+                        body: { email: fd.get("email"), password: fd.get("password") }
+                    });
+                } else {
+                    auth = await api("/auth/register", {
+                        method: "POST", auth: false,
+                        body: {
+                            name: fd.get("name"), email: fd.get("email"),
+                            password: fd.get("password"), role: fd.get("role")
+                        }
+                    });
+                }
+                handleAuthSuccess(auth);
+            } catch (err) {
+                toast(err.message, "error");
+            }
+        });
+
+        setMode("login");
+    }
+
+    function handleAuthSuccess(auth) {
+        session.token = auth.token;
+        // Prefer backend response role; fall back to JWT payload claim.
+        const claims = decodeJwt(auth.token);
+        session.role = auth.role || claims.role;
+        session.name = auth.name || claims.sub;
+        session.email = auth.email || claims.sub;
+        toast(`Welcome, ${session.name || session.email}`, "success");
+        routeByRole();
+    }
+
+    /* --------------------------- Role routing -------------------------- */
+    function routeByRole() {
+        document.getElementById("topbar").classList.remove("hidden");
+        document.getElementById("roleBadge").textContent = session.role;
+        document.getElementById("userLabel").textContent = session.email || "";
+        if (session.role === "ADMIN") {
+            renderDashboard();
+        } else if (session.role === "USER") {
+            renderStorefront();
+        } else {
+            toast("Unknown role; signing out.", "error");
+            logout();
+        }
+    }
+
+    function logout() {
+        session.token = null; session.role = null; session.name = null; session.email = null;
+        renderAuth();
+    }
+    document.getElementById("logoutBtn").onclick = logout;
+
+    /* =================================================================== *
+     *  STOREFRONT VIEW (USER)
+     * =================================================================== */
+    async function renderStorefront() {
+        const app = document.getElementById("app");
+        app.innerHTML = `
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+          <section class="lg:col-span-2">
+            <div class="flex items-center justify-between mb-5">
+              <h2 class="text-lg font-semibold">Shop</h2>
+              <span class="text-xs text-slate-500">Curated essentials</span>
+            </div>
+            <div id="productGrid" class="grid grid-cols-1 sm:grid-cols-2 gap-4"></div>
+          </section>
+          <aside class="lg:col-span-1">
+            <div class="sticky top-20 border border-slate-800 rounded-xl bg-slate-900/40 p-5">
+              <div class="flex items-center justify-between mb-4">
+                <h2 class="text-lg font-semibold">Cart</h2>
+                <button id="refreshCart" class="text-xs text-slate-500 hover:text-brand-400">Refresh</button>
+              </div>
+              <div id="cartItems" class="space-y-3"></div>
+              <div id="cartFooter" class="mt-5 pt-4 border-t border-slate-800 hidden">
+                <div class="flex items-center justify-between text-sm mb-4">
+                  <span class="text-slate-400">Total</span>
+                  <span id="cartTotal" class="font-semibold text-brand-400">$0.00</span>
+                </div>
+                <button id="checkoutBtn" class="w-full bg-brand-600 hover:bg-brand-500 text-white text-sm font-medium rounded-lg py-2.5 transition">Checkout</button>
+              </div>
+            </div>
+          </aside>
+        </div>`;
+
+        document.getElementById("refreshCart").onclick = loadCart;
+        document.getElementById("checkoutBtn")?.addEventListener("click", checkout);
+
+        await Promise.all([loadProducts(), loadCart()]);
+    }
+
+    async function loadProducts() {
+        const grid = document.getElementById("productGrid");
+        try {
+            const products = await api("/products", { auth: false });
+            if (!products.length) {
+                grid.innerHTML = `<p class="text-sm text-slate-500">No products available.</p>`;
+                return;
+            }
+            grid.innerHTML = products.map((p) => `
+          <div class="group border border-slate-800 rounded-xl overflow-hidden bg-slate-900/40 hover:border-slate-700 transition">
+            <div class="aspect-[4/3] bg-slate-800 overflow-hidden">
+              <img src="${esc(p.imageUrl)}" alt="${esc(p.name)}" class="h-full w-full object-cover group-hover:scale-105 transition duration-300" onerror="this.style.display='none'" />
+            </div>
+            <div class="p-4">
+              <div class="flex items-start justify-between gap-2">
+                <div>
+                  <h3 class="text-sm font-medium">${esc(p.name)}</h3>
+                  <p class="text-[11px] text-slate-500 mt-0.5">${esc(p.category || "")}</p>
+                </div>
+                <span class="text-sm font-semibold text-brand-400">${money(p.price)}</span>
+              </div>
+              <p class="text-xs text-slate-500 mt-2 line-clamp-2">${esc(p.description || "")}</p>
+              <button data-id="${esc(p.id)}" class="addToCart mt-4 w-full border border-brand-600/40 text-brand-400 hover:bg-brand-600 hover:text-white text-xs font-medium rounded-lg py-2 transition">Add to Cart</button>
+            </div>
+          </div>`).join("");
+
+            grid.querySelectorAll(".addToCart").forEach((btn) => {
+                btn.addEventListener("click", () => addToCart(btn.dataset.id));
+            });
+        } catch (err) {
+            toast(err.message, "error");
+            grid.innerHTML = `<p class="text-sm text-red-400">Failed to load products.</p>`;
+        }
+    }
+
+    async function addToCart(productId) {
+        try {
+            await api("/cart/items", { method: "POST", body: { productId, quantity: 1 } });
+            toast("Added to cart", "success");
+            await loadCart();
+        } catch (err) { toast(err.message, "error"); }
+    }
+
+    async function loadCart() {
+        const list = document.getElementById("cartItems");
+        const footer = document.getElementById("cartFooter");
+        if (!list) return;
+        try {
+            const items = await api("/cart");
+            if (!items.length) {
+                list.innerHTML = `<p class="text-sm text-slate-500">Your cart is empty.</p>`;
+                footer.classList.add("hidden");
+                return;
+            }
+            list.innerHTML = items.map((it) => `
+          <div class="flex items-center gap-3">
+            <div class="h-12 w-12 rounded-lg bg-slate-800 overflow-hidden shrink-0">
+              <img src="${esc(it.imageUrl)}" class="h-full w-full object-cover" onerror="this.style.display='none'" />
+            </div>
+            <div class="flex-1 min-w-0">
+              <p class="text-sm truncate">${esc(it.productName)}</p>
+              <p class="text-[11px] text-slate-500">${money(it.price)} each</p>
+            </div>
+            <div class="flex items-center gap-1">
+              <button data-id="${esc(it.id)}" data-q="${it.quantity - 1}" class="qtyBtn h-6 w-6 rounded border border-slate-700 text-slate-400 hover:text-white leading-none">-</button>
+              <span class="w-6 text-center text-sm">${it.quantity}</span>
+              <button data-id="${esc(it.id)}" data-q="${it.quantity + 1}" class="qtyBtn h-6 w-6 rounded border border-slate-700 text-slate-400 hover:text-white leading-none">+</button>
+              <button data-id="${esc(it.id)}" class="removeBtn ml-1 h-6 w-6 rounded border border-slate-700 text-red-400 hover:bg-red-500/10 leading-none">×</button>
+            </div>
+          </div>`).join("");
+
+            const total = items.reduce((sum, it) => sum + it.price * it.quantity, 0);
+            document.getElementById("cartTotal").textContent = money(total);
+            footer.classList.remove("hidden");
+
+            list.querySelectorAll(".qtyBtn").forEach((b) =>
+                b.addEventListener("click", () => updateQty(b.dataset.id, parseInt(b.dataset.q, 10))));
+            list.querySelectorAll(".removeBtn").forEach((b) =>
+                b.addEventListener("click", () => removeItem(b.dataset.id)));
+        } catch (err) {
+            toast(err.message, "error");
+            list.innerHTML = `<p class="text-sm text-red-400">Failed to load cart.</p>`;
+        }
+    }
+
+    async function updateQty(itemId, quantity) {
+        if (quantity < 1) return removeItem(itemId);
+        try {
+            await api(`/cart/items/${itemId}`, { method: "PATCH", body: { quantity } });
+            await loadCart();
+        } catch (err) { toast(err.message, "error"); }
+    }
+
+    async function removeItem(itemId) {
+        try {
+            await api(`/cart/items/${itemId}`, { method: "DELETE" });
+            toast("Item removed", "info");
+            await loadCart();
+        } catch (err) { toast(err.message, "error"); }
+    }
+
+    async function checkout() {
+        try {
+            const order = await api("/cart/checkout", { method: "POST" });
+            toast(`Order confirmed · ${money(order.total)}`, "success");
+            await loadCart();
+        } catch (err) { toast(err.message, "error"); }
+    }
+
+    /* =================================================================== *
+     *  DASHBOARD VIEW (ADMIN)
+     * =================================================================== */
+    async function renderDashboard() {
+        const app = document.getElementById("app");
+        app.innerHTML = `
+        <div class="flex items-center justify-between mb-6">
+          <div>
+            <h2 class="text-lg font-semibold">Product Management</h2>
+            <p class="text-xs text-slate-500">Create, edit and remove catalog items</p>
+          </div>
+          <button id="newProductBtn" class="bg-brand-600 hover:bg-brand-500 text-white text-sm font-medium rounded-lg px-4 py-2 transition">+ New Product</button>
+        </div>
+        <div class="border border-slate-800 rounded-xl overflow-hidden">
+          <table class="w-full text-sm">
+            <thead class="bg-slate-900/60 text-slate-400 text-xs uppercase tracking-wider">
+              <tr>
+                <th class="text-left font-medium px-4 py-3">Product</th>
+                <th class="text-left font-medium px-4 py-3 hidden sm:table-cell">Category</th>
+                <th class="text-right font-medium px-4 py-3">Price</th>
+                <th class="text-right font-medium px-4 py-3 hidden sm:table-cell">Stock</th>
+                <th class="text-right font-medium px-4 py-3">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="productRows" class="divide-y divide-slate-800"></tbody>
+          </table>
+        </div>`;
+
+        document.getElementById("newProductBtn").onclick = () => openProductModal();
+        await loadAdminProducts();
+    }
+
+    async function loadAdminProducts() {
+        const rows = document.getElementById("productRows");
+        try {
+            const products = await api("/products", { auth: false });
+            if (!products.length) {
+                rows.innerHTML = `<tr><td colspan="5" class="px-4 py-6 text-center text-slate-500">No products yet.</td></tr>`;
+                return;
+            }
+            rows.innerHTML = products.map((p) => `
+          <tr class="hover:bg-slate-900/40">
+            <td class="px-4 py-3">
+              <div class="flex items-center gap-3">
+                <div class="h-9 w-9 rounded-md bg-slate-800 overflow-hidden shrink-0">
+                  <img src="${esc(p.imageUrl)}" class="h-full w-full object-cover" onerror="this.style.display='none'" />
+                </div>
+                <span class="font-medium">${esc(p.name)}</span>
+              </div>
+            </td>
+            <td class="px-4 py-3 hidden sm:table-cell text-slate-400">${esc(p.category || "—")}</td>
+            <td class="px-4 py-3 text-right text-brand-400 font-medium">${money(p.price)}</td>
+            <td class="px-4 py-3 hidden sm:table-cell text-right text-slate-400">${p.stock}</td>
+            <td class="px-4 py-3 text-right whitespace-nowrap">
+              <button data-id="${esc(p.id)}" class="editBtn text-xs px-2 py-1 rounded border border-slate-700 hover:border-brand-500 hover:text-brand-400">Edit</button>
+              <button data-id="${esc(p.id)}" class="delBtn text-xs px-2 py-1 rounded border border-slate-700 hover:border-red-500 hover:text-red-400">Delete</button>
+            </td>
+          </tr>`).join("");
+
+            rows.querySelectorAll(".editBtn").forEach((b) =>
+                b.addEventListener("click", () => {
+                    const p = products.find((x) => x.id === b.dataset.id);
+                    openProductModal(p);
+                }));
+            rows.querySelectorAll(".delBtn").forEach((b) =>
+                b.addEventListener("click", () => deleteProduct(b.dataset.id)));
+        } catch (err) {
+            toast(err.message, "error");
+            rows.innerHTML = `<tr><td colspan="5" class="px-4 py-6 text-center text-red-400">Failed to load products.</td></tr>`;
+        }
+    }
+
+    function openProductModal(product = null) {
+        const isEdit = !!product;
+        const root = document.getElementById("modalRoot");
+        root.innerHTML = `
+        <div class="fixed inset-0 z-40 bg-black/60 backdrop-blur-sm flex items-center justify-center px-4">
+          <div class="w-full max-w-md border border-slate-800 rounded-xl bg-slate-900 p-6">
+            <h3 class="text-base font-semibold mb-4">${isEdit ? "Edit Product" : "New Product"}</h3>
+            <form id="productForm" class="space-y-3">
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">Name</label>
+                <input name="name" required value="${esc(product?.name || "")}" class="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-brand-500" />
+              </div>
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">Description</label>
+                <textarea name="description" rows="2" class="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-brand-500">${esc(product?.description || "")}</textarea>
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs text-slate-400 mb-1">Price</label>
+                  <input name="price" type="number" step="0.01" min="0" required value="${product?.price ?? ""}" class="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-brand-500" />
+                </div>
+                <div>
+                  <label class="block text-xs text-slate-400 mb-1">Stock</label>
+                  <input name="stock" type="number" min="0" required value="${product?.stock ?? ""}" class="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-brand-500" />
+                </div>
+              </div>
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">Category</label>
+                <input name="category" value="${esc(product?.category || "")}" class="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-brand-500" />
+              </div>
+              <div>
+                <label class="block text-xs text-slate-400 mb-1">Image URL</label>
+                <input name="imageUrl" value="${esc(product?.imageUrl || "")}" class="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-brand-500" />
+              </div>
+              <div class="flex gap-2 pt-3">
+                <button type="button" id="cancelModal" class="flex-1 border border-slate-700 text-slate-300 text-sm rounded-lg py-2 hover:border-slate-500">Cancel</button>
+                <button type="submit" class="flex-1 bg-brand-600 hover:bg-brand-500 text-white text-sm font-medium rounded-lg py-2">${isEdit ? "Save" : "Create"}</button>
+              </div>
+            </form>
+          </div>
+        </div>`;
+
+        const close = () => (root.innerHTML = "");
+        document.getElementById("cancelModal").onclick = close;
+
+        document.getElementById("productForm").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const fd = new FormData(e.target);
+            const payload = {
+                name: fd.get("name"),
+                description: fd.get("description"),
+                price: parseFloat(fd.get("price")),
+                stock: parseInt(fd.get("stock"), 10),
+                category: fd.get("category"),
+                imageUrl: fd.get("imageUrl")
+            };
+            try {
+                if (isEdit) {
+                    await api(`/products/${product.id}`, { method: "PUT", body: payload });
+                    toast("Product updated", "success");
+                } else {
+                    await api("/products", { method: "POST", body: payload });
+                    toast("Product created", "success");
+                }
+                close();
+                await loadAdminProducts();
+            } catch (err) { toast(err.message, "error"); }
+        });
+    }
+
+    async function deleteProduct(id) {
+        if (!confirm("Delete this product? This affects MongoDB permanently.")) return;
+        try {
+            await api(`/products/${id}`, { method: "DELETE" });
+            toast("Product deleted", "info");
+            await loadAdminProducts();
+        } catch (err) { toast(err.message, "error"); }
+    }
+
+    /* =================================================================== *
+     *  BOOTSTRAP
+     * =================================================================== */
+    (function init() {
+        const token = session.token;
+        if (token) {
+            const claims = decodeJwt(token);
+            const stillValid = claims.exp ? claims.exp * 1000 > Date.now() : true;
+            if (stillValid && claims.role) {
+                session.role = claims.role;
+                session.email = claims.sub;
+                session.name = claims.sub;
+                routeByRole();
+                return;
+            }
+            session.token = null;
+        }
+        renderAuth();
+    })();
+</script>
+</body>
+</html>
